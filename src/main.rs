@@ -37,6 +37,7 @@ fn usage() {
            --shell     open bash in the VM instead of claude\n\n\
          To add a toolchain, create .hakobune/Containerfile in the project, starting\n\
          with `FROM hakobune:latest`. Editing it triggers a rebuild.\n\n\
+         Run it from the root of a git repo.\n\
          .git is mounted read-only; commit on the host. Login state persists in\n\
          ~/.hakobune/config. ANTHROPIC_API_KEY and CLAUDE_CODE_OAUTH_TOKEN are\n\
          forwarded when set."
@@ -77,6 +78,13 @@ fn run() -> Result<(), Err> {
     let cwd = std::env::current_dir()?;
     let cwd = cwd.to_str().ok_or("current directory is not UTF-8")?;
 
+    // Mounted read-only below: a hook or config written in the VM would run on
+    // the host. Without a real .git directory here, the VM could create one.
+    let git_dir = format!("{cwd}/.git");
+    if !std::fs::symlink_metadata(&git_dir).is_ok_and(|m| m.is_dir()) {
+        return Err("no .git directory here; run from the root of a git repo (not a worktree), or `git init` first".into());
+    }
+
     ensure_system()?;
     if update || !have_image(IMAGE)? {
         build_base(&state, update)?;
@@ -87,12 +95,7 @@ fn run() -> Result<(), Err> {
     let tty = std::io::stdin().is_terminal().then_some("--tty");
     let mount = format!("{cwd}:{cwd}");
     let config = format!("{}:/config", config.display());
-    // .git read-only: a hook or config written in the VM would run on the host.
-    // Commits happen on the host anyway.
-    let git_dir = format!("{cwd}/.git");
-    let git_ro = Path::new(&git_dir).is_dir().then(|| {
-        ["--mount".to_string(), format!("type=bind,source={git_dir},target={git_dir},readonly")]
-    });
+    let git_ro = format!("type=bind,source={git_dir},target={git_dir},readonly");
     let forwarded_env = FORWARD_ENV
         .iter()
         .copied()
@@ -106,7 +109,7 @@ fn run() -> Result<(), Err> {
         .args(["--cpus", &cpus, "--memory", &memory])
         // Same path inside as outside, so paths claude prints are valid on the host.
         .args(["--volume", &mount, "--workdir", cwd])
-        .args(git_ro.iter().flatten())
+        .args(["--mount", &git_ro])
         // Login state lives on the host and survives the throwaway container.
         .args(["--volume", &config])
         .args(["--env", "CLAUDE_CONFIG_DIR=/config"])
@@ -161,21 +164,18 @@ fn build_base(state: &Path, no_cache: bool) -> Result<(), Err> {
 /// Builds the project's own image if it has a Containerfile, and returns its tag.
 fn project_image(project: &Path, update: bool) -> Result<Option<String>, Err> {
     let file = project.join(PROJECT_FILE);
-    let text = match std::fs::read(&file) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", file.display()).into()),
-    };
+    if !file.try_exists()? {
+        return Ok(None);
+    }
 
-    // Tag by content, so an edited file misses the old image and rebuilds.
+    // One tag per project, so projects can't pick up each other's image.
     let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
+    project.hash(&mut hasher);
     let tag = format!("hakobune-project:{:016x}", hasher.finish());
 
-    if update || !have_image(&tag)? {
-        // Context is .hakobune/, so target/ and friends aren't sent to the builder.
-        build(&tag, &file, &project.join(".hakobune"), update)?;
-    }
+    // Always build: the layer cache notices a new base image or an edited file.
+    // Context is .hakobune/, so target/ and friends aren't sent to the builder.
+    build(&tag, &file, &project.join(".hakobune"), update)?;
     Ok(Some(tag))
 }
 
@@ -187,7 +187,10 @@ fn build(tag: &str, file: &Path, ctx: &Path, no_cache: bool) -> Result<(), Err> 
             .arg("--file")
             .arg(file)
             .args(no_cache)
-            .arg(ctx),
+            .arg(ctx)
+            // Keep stdout for claude, so `hakobune -p ... | jq` works.
+            // Not --quiet: it hangs in container 1.5.0.
+            .stdout(std::io::stderr()),
     )
 }
 
