@@ -1,0 +1,10 @@
+# Copy to .hakobune/Containerfile in your project.
+FROM hakobune:latest
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential \
+ && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal -c clippy -c rustfmt
+ENV PATH=/root/.cargo/bin:$PATH
+# The project is shared with macOS, so keep Linux build output out of its target/.
+# Remove this line to keep builds between sessions.
+ENV CARGO_TARGET_DIR=/root/target
