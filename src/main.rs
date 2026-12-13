@@ -15,9 +15,12 @@ const CONTAINERFILE: &str = r#"FROM debian:bookworm-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl git ripgrep \
  && rm -rf /var/lib/apt/lists/*
-RUN curl -fsSL https://claude.ai/install.sh | bash
+RUN curl -fsSL https://claude.ai/install.sh -o /tmp/install.sh && bash /tmp/install.sh && rm /tmp/install.sh
 ENV PATH=/root/.local/bin:$PATH
 "#;
+
+// Copies the profile into place, then hands off to claude or bash ("$0").
+const ENTRY: &str = r#"mkdir -p /config && cp -a /seed/. /config/ && exec "$0" "$@""#;
 
 // Forwarded by bare name so secrets never show up in argv.
 const FORWARD_ENV: &[&str] = &["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "TERM", "COLORTERM"];
@@ -31,22 +34,25 @@ fn main() {
 
 fn usage() {
     eprintln!(
-        "hakobune [--update] [--shell] [--cpus 4] [--memory 4G] [--] [claude args...]\n\n\
+        "hakobune [--update] [--shell] [-C name] [--cpus 4] [--memory 4G] [--] [claude args...]\n\n\
          Runs Claude Code in an Apple `container` VM with the current directory mounted.\n  \
            --update    rebuild the image without cache (new Claude Code and packages)\n  \
-           --shell     open bash in the VM instead of claude\n\n\
+           --shell     open bash in the VM instead of claude\n  \
+           -C NAME     use the config in ~/.hakobune/profiles/NAME (default: default)\n\n\
          To add a toolchain, create .hakobune/Containerfile in the project, starting\n\
          with `FROM hakobune:latest`. Editing it triggers a rebuild.\n\n\
          Run it from the root of a git repo.\n\
-         .git is mounted read-only; commit on the host. Login state persists in\n\
-         ~/.hakobune/config. ANTHROPIC_API_KEY and CLAUDE_CODE_OAUTH_TOKEN are\n\
-         forwarded when set."
+         .git is mounted read-only; commit on the host.\n\n\
+         The profile is copied into the VM at start; nothing written in the VM\n\
+         persists. Authenticate once on the host with `claude setup-token` and\n\
+         export CLAUDE_CODE_OAUTH_TOKEN; it and ANTHROPIC_API_KEY are forwarded."
     );
 }
 
 fn run() -> Result<(), Err> {
     let mut update = false;
     let mut shell = false;
+    let mut profile = "default".to_string();
     let mut cpus = "4".to_string();
     let mut memory = "4G".to_string();
     let mut claude_args: Vec<String> = Vec::new();
@@ -56,6 +62,7 @@ fn run() -> Result<(), Err> {
         match a.as_str() {
             "--update" => update = true,
             "--shell" => shell = true,
+            "-C" | "--config" => profile = it.next().ok_or("-C needs a profile name")?,
             "--cpus" => cpus = it.next().ok_or("--cpus needs a value")?,
             "--memory" => memory = it.next().ok_or("--memory needs a value")?,
             "-h" | "--help" => {
@@ -73,8 +80,24 @@ fn run() -> Result<(), Err> {
 
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME not set")?);
     let state = home.join(".hakobune");
-    let config = state.join("config");
-    std::fs::create_dir_all(&config)?;
+
+    if profile.is_empty() || profile.starts_with('.') || profile.contains('/') {
+        return Err(format!("invalid profile name {profile:?}").into());
+    }
+    let profiles = state.join("profiles");
+    let seed = profiles.join(&profile);
+    if !seed.is_dir() {
+        if profile != "default" {
+            return Err(format!(
+                "no profile {profile:?}: create the folder {} and put a Claude config there",
+                seed.display()
+            )
+            .into());
+        }
+        std::fs::create_dir_all(&seed)?;
+        // Skips the first-run theme dialog, which would otherwise show every time.
+        std::fs::write(seed.join(".claude.json"), "{\"hasCompletedOnboarding\":true}\n")?;
+    }
     let cwd = std::env::current_dir()?;
     let cwd = cwd.to_str().ok_or("current directory is not UTF-8")?;
 
@@ -94,7 +117,7 @@ fn run() -> Result<(), Err> {
     // No tty when piped, so `echo ... | hakobune -p` works.
     let tty = std::io::stdin().is_terminal().then_some("--tty");
     let mount = format!("{cwd}:{cwd}");
-    let config = format!("{}:/config", config.display());
+    let seed_ro = format!("type=bind,source={},target=/seed,readonly", seed.display());
     let git_ro = format!("type=bind,source={git_dir},target={git_dir},readonly");
     let forwarded_env = FORWARD_ENV
         .iter()
@@ -110,15 +133,15 @@ fn run() -> Result<(), Err> {
         // Same path inside as outside, so paths claude prints are valid on the host.
         .args(["--volume", &mount, "--workdir", cwd])
         .args(["--mount", &git_ro])
-        // Login state lives on the host and survives the throwaway container.
-        .args(["--volume", &config])
+        // The profile is copied in below; writes stay in the throwaway container.
+        .args(["--mount", &seed_ro])
         .args(["--env", "CLAUDE_CONFIG_DIR=/config"])
         // Lets --dangerously-skip-permissions run as root.
         .args(["--env", "IS_SANDBOX=1"])
         // An update inside the container is lost on exit. Use --update.
         .args(["--env", "DISABLE_AUTOUPDATER=1"])
         .args(forwarded_env)
-        .args([image.as_str(), program])
+        .args([image.as_str(), "bash", "-c", ENTRY, program])
         .args(&claude_args)
         // exec so signals and the exit code are claude's, not ours.
         .exec();
@@ -180,10 +203,17 @@ fn project_image(project: &Path, update: bool) -> Result<Option<String>, Err> {
 }
 
 fn build(tag: &str, file: &Path, ctx: &Path, no_cache: bool) -> Result<(), Err> {
+    // Builds cold-starting the buildkit VM can hit the XPC timeout.
+    eprintln!("hakobune: starting builder...");
+    check(container().args(["builder", "start"]))?;
+    eprintln!("hakobune: building {tag}...");
     let no_cache = no_cache.then_some("--no-cache");
+    // The progress UI needs a tty; stay plain when piped.
+    let progress = (!std::io::stderr().is_terminal()).then_some("--progress=plain");
     check(
         container()
             .args(["build", "--tag", tag])
+            .args(progress)
             .arg("--file")
             .arg(file)
             .args(no_cache)
