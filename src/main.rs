@@ -1,5 +1,6 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::IsTerminal;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -19,8 +20,19 @@ RUN curl -fsSL https://claude.ai/install.sh -o /tmp/install.sh && bash /tmp/inst
 ENV PATH=/root/.local/bin:$PATH
 "#;
 
-// Copies the profile into place, then hands off to claude or bash ("$0").
-const ENTRY: &str = r#"mkdir -p /config && cp -a /seed/. /config/ && exec "$0" "$@""#;
+// Copies the profile and login into place, runs claude or bash ("$0"), and
+// saves the login back out, the only thing that leaves the VM.
+const ENTRY: &str = r#"mkdir -p /config && cp -a /seed/. /config/ && cp /creds/credentials.json /config/.credentials.json
+"$0" "$@"
+s=$?
+# Save the login back; a missing file means /logout, which persists as well.
+if [ -d /creds ]; then
+    cp /config/.credentials.json /creds/credentials.json 2>/dev/null \
+        || { printf '{}\n' > /creds/credentials.json; echo "hakobune: logged out" >&2; }
+else
+    echo "hakobune: no /creds mount, login not saved" >&2
+fi
+exit $s"#;
 
 // Forwarded by bare name so secrets never show up in argv.
 const FORWARD_ENV: &[&str] = &["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "TERM", "COLORTERM"];
@@ -43,9 +55,10 @@ fn usage() {
          with `FROM hakobune:latest`. Editing it triggers a rebuild.\n\n\
          Run it from the root of a git repo.\n\
          .git is mounted read-only; commit on the host.\n\n\
-         The profile is copied into the VM at start; nothing written in the VM\n\
-         persists. Authenticate once on the host with `claude setup-token` and\n\
-         export CLAUDE_CODE_OAUTH_TOKEN; it and ANTHROPIC_API_KEY are forwarded."
+         The profile is copied into the VM at start. Nothing written in the VM\n\
+         persists except the login: /login once, it is kept in\n\
+         ~/.hakobune/credentials.json. CLAUDE_CODE_OAUTH_TOKEN and\n\
+         ANTHROPIC_API_KEY are forwarded when set and take precedence."
     );
 }
 
@@ -98,6 +111,7 @@ fn run() -> Result<(), Err> {
         // Skips the first-run theme dialog, which would otherwise show every time.
         std::fs::write(seed.join(".claude.json"), "{\"hasCompletedOnboarding\":true}\n")?;
     }
+    let creds = credentials(&state)?;
     let cwd = std::env::current_dir()?;
     let cwd = cwd.to_str().ok_or("current directory is not UTF-8")?;
 
@@ -118,6 +132,7 @@ fn run() -> Result<(), Err> {
     let tty = std::io::stdin().is_terminal().then_some("--tty");
     let mount = format!("{cwd}:{cwd}");
     let seed_ro = format!("type=bind,source={},target=/seed,readonly", seed.display());
+    let creds_rw = format!("type=bind,source={},target=/creds", creds.display());
     let git_ro = format!("type=bind,source={git_dir},target={git_dir},readonly");
     let forwarded_env = FORWARD_ENV
         .iter()
@@ -135,6 +150,7 @@ fn run() -> Result<(), Err> {
         .args(["--mount", &git_ro])
         // The profile is copied in below; writes stay in the throwaway container.
         .args(["--mount", &seed_ro])
+        .args(["--mount", &creds_rw])
         .args(["--env", "CLAUDE_CONFIG_DIR=/config"])
         // Lets --dangerously-skip-permissions run as root.
         .args(["--env", "IS_SANDBOX=1"])
@@ -146,6 +162,40 @@ fn run() -> Result<(), Err> {
         // exec so signals and the exit code are claude's, not ours.
         .exec();
     Err(err.into())
+}
+
+/// A folder holding the one file that outlives sessions, so a login done in
+/// the VM persists. Anything else a session left in it is thrown away.
+fn credentials(state: &Path) -> Result<PathBuf, Err> {
+    let dir = state.join("creds");
+    std::fs::create_dir_all(&dir)?;
+    for e in std::fs::read_dir(&dir)? {
+        let e = e?;
+        if e.file_name() != "credentials.json" {
+            let p = e.path();
+            if e.file_type()?.is_dir() {
+                std::fs::remove_dir_all(&p)?;
+            } else {
+                std::fs::remove_file(&p)?;
+            }
+        }
+    }
+    let path = dir.join("credentials.json");
+    match std::fs::symlink_metadata(&path) {
+        Err(_) => {
+            std::fs::write(&path, "{}\n")?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(m) => {
+            if !m.is_file()
+                || m.len() > 16 * 1024
+                || !std::fs::read_to_string(&path)?.trim_start().starts_with('{')
+            {
+                return Err(format!("{} does not look like a credentials file", path.display()).into());
+            }
+        }
+    }
+    Ok(dir)
 }
 
 fn container() -> Command {
