@@ -93,6 +93,8 @@ fn run() -> Result<(), Err> {
 
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME not set")?);
     let state = home.join(".hakobune");
+    std::fs::create_dir_all(&state)?;
+    version_check(&state);
 
     if profile.is_empty() || profile.starts_with('.') || profile.contains('/') {
         return Err(format!("invalid profile name {profile:?}").into());
@@ -162,6 +164,53 @@ fn run() -> Result<(), Err> {
         // exec so signals and the exit code are claude's, not ours.
         .exec();
     Err(err.into())
+}
+
+// Checks at most daily and never blocks a run.
+fn version_check(state: &Path) {
+    let _ = (|| -> Result<(), Err> {
+        let cache = state.join("latest-container");
+        let fresh = std::fs::metadata(&cache)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age.as_secs() < 24 * 3600);
+        if !fresh {
+            let out = Command::new("curl")
+                .args(["-sI", "--max-time", "2"])
+                .arg("https://github.com/apple/container/releases/latest")
+                .output()?;
+            let head = String::from_utf8_lossy(&out.stdout).into_owned();
+            let latest = head
+                .split("/releases/tag/")
+                .nth(1)
+                .and_then(|r| r.split_whitespace().next())
+                .ok_or("no tag in response")?;
+            std::fs::write(&cache, latest)?;
+        }
+        let latest = std::fs::read_to_string(&cache)?;
+        let latest = latest.trim();
+        let out = Command::new("container").arg("--version").output()?;
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let installed = stdout
+            .split_whitespace()
+            .find(|w| w.starts_with(|c: char| c.is_ascii_digit()))
+            .ok_or("no version in output")?;
+        if semver(installed) < semver(latest) {
+            let warning = format!("hakobune: container {installed} is installed but {latest} is out; old versions are unreliable (brew upgrade container)");
+            if std::io::stderr().is_terminal() {
+                eprintln!("\x1b[33m{warning}\x1b[0m");
+            } else {
+                eprintln!("{warning}");
+            }
+        }
+        Ok(())
+    })();
+}
+
+fn semver(v: &str) -> (u64, u64, u64) {
+    let mut it = v.trim_start_matches('v').split('.').map(|p| p.parse().unwrap_or(0));
+    (it.next().unwrap_or(0), it.next().unwrap_or(0), it.next().unwrap_or(0))
 }
 
 /// A folder holding the one file that outlives sessions, so a login done in
