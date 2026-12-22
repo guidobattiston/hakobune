@@ -7,7 +7,11 @@ use std::process::{Command, Stdio};
 
 type Err = Box<dyn std::error::Error>;
 
-const IMAGE: &str = "hakobune:latest";
+// Images are named in full, the way `container build` stores them. Given a
+// short name, `container run` prefers an image built by an older version that
+// stored the short name as is, and would keep starting that one after a rebuild.
+const REGISTRY: &str = "docker.io/library/";
+const IMAGE: &str = "docker.io/library/hakobune:latest";
 const PROJECT_FILE: &str = ".hakobune/Containerfile";
 
 // Root inside the VM: virtiofs ownership mapping can't get in the way, and
@@ -321,11 +325,13 @@ fn ensure_system() -> Result<(), Err> {
 }
 
 fn have_image(tag: &str) -> Result<bool, Err> {
-    let out = container().args(["image", "list", "--quiet"]).output()?;
-    // ends_with: the listing may carry a registry prefix. A miss only costs a cached build.
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .any(|l| l.trim().ends_with(tag)))
+    // Not `image list`: it prints short names, which can't tell our image from
+    // an old one stored as plain `hakobune:latest`.
+    let out = container().args(["image", "inspect", tag]).stderr(Stdio::null()).output()?;
+    // Also look for the name, in case a missing image is not an error. A miss
+    // only costs a cached build.
+    let short = tag.strip_prefix(REGISTRY).unwrap_or(tag);
+    Ok(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(short))
 }
 
 fn build_base(state: &Path, no_cache: bool) -> Result<(), Err> {
@@ -346,7 +352,7 @@ fn project_image(project: &Path, update: bool) -> Result<Option<String>, Err> {
     // One tag per project, so projects can't pick up each other's image.
     let mut hasher = DefaultHasher::new();
     project.hash(&mut hasher);
-    let tag = format!("hakobune-project:{:016x}", hasher.finish());
+    let tag = format!("{REGISTRY}hakobune-project:{:016x}", hasher.finish());
 
     // Always build: the layer cache notices a new base image or an edited file.
     // Context is .hakobune/, so target/ and friends aren't sent to the builder.
