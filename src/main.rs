@@ -46,11 +46,13 @@ fn main() {
 
 fn usage() {
     eprintln!(
-        "hakobune [--update] [--shell] [-C name] [--cpus 4] [--memory 4G] [--] [claude args...]\n\n\
+        "hakobune [--update] [--shell] [-C name] [-P name]... [--cpus 4] [--memory 4G] [--] [claude args...]\n\n\
          Runs Claude Code in an Apple `container` VM with the current directory mounted.\n  \
            --update    rebuild the image without cache (new Claude Code and packages)\n  \
            --shell     open bash in the VM instead of claude\n  \
-           -C NAME     use the config in ~/.hakobune/profiles/NAME (default: default)\n\n\
+           -C NAME     use the config in ~/.hakobune/profiles/NAME (default: default)\n  \
+           -P NAME     add ~/.hakobune/prompts/NAME.md to Claude's system prompt;\n  \
+                       repeat it to add several\n\n\
          To add a toolchain, create .hakobune/Containerfile in the project, starting\n\
          with `FROM hakobune:latest`. Editing it triggers a rebuild.\n\n\
          Run it from the root of a git repo.\n\
@@ -66,6 +68,7 @@ fn run() -> Result<(), Err> {
     let mut update = false;
     let mut shell = false;
     let mut profile = "default".to_string();
+    let mut prompts: Vec<String> = Vec::new();
     let mut cpus = "4".to_string();
     let mut memory = "4G".to_string();
     let mut claude_args: Vec<String> = Vec::new();
@@ -76,6 +79,7 @@ fn run() -> Result<(), Err> {
             "--update" => update = true,
             "--shell" => shell = true,
             "-C" | "--config" => profile = it.next().ok_or("-C needs a profile name")?,
+            "-P" => prompts.push(it.next().ok_or("-P needs a prompt name")?),
             "--cpus" => cpus = it.next().ok_or("--cpus needs a value")?,
             "--memory" => memory = it.next().ok_or("--memory needs a value")?,
             "-h" | "--help" => {
@@ -142,6 +146,9 @@ fn run() -> Result<(), Err> {
         .filter(|name| std::env::var_os(name).is_some())
         .flat_map(|name| ["--env", name]);
     let program = if shell { "bash" } else { "claude" };
+    let prompt_ro = if shell { None } else { joined_prompt(&state, &prompts)? }
+        .map(|dir| format!("type=bind,source={},target=/prompt,readonly", dir.display()));
+    let prompt_args = prompt_ro.as_ref().map(|_| ["--append-system-prompt-file", "/prompt/system-prompt.md"]);
 
     let err = container()
         .args(["run", "--rm", "--interactive"])
@@ -153,6 +160,7 @@ fn run() -> Result<(), Err> {
         // The profile is copied in below; writes stay in the throwaway container.
         .args(["--mount", &seed_ro])
         .args(["--mount", &creds_rw])
+        .args(prompt_ro.iter().flat_map(|m| ["--mount", m.as_str()]))
         .args(["--env", "CLAUDE_CONFIG_DIR=/config"])
         // Lets --dangerously-skip-permissions run as root.
         .args(["--env", "IS_SANDBOX=1"])
@@ -160,10 +168,55 @@ fn run() -> Result<(), Err> {
         .args(["--env", "DISABLE_AUTOUPDATER=1"])
         .args(forwarded_env)
         .args([image.as_str(), "bash", "-c", ENTRY, program])
+        // Before claude's args, so it also works ahead of a subcommand.
+        .args(prompt_args.into_iter().flatten())
         .args(&claude_args)
         // exec so signals and the exit code are claude's, not ours.
         .exec();
     Err(err.into())
+}
+
+/// Joins the chosen prompts into one file, since claude keeps only the last
+/// --append-system-prompt-file, and returns the folder holding it. The VM sees
+/// that folder and not the other prompts.
+fn joined_prompt(state: &Path, names: &[String]) -> Result<Option<PathBuf>, Err> {
+    // We exec and can't clean up after a session, so drop folders unused for a month.
+    let cache = state.join("prompt-cache");
+    for e in std::fs::read_dir(&cache).into_iter().flatten().flatten() {
+        let age = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|a| a.as_secs() > 30 * 24 * 3600) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let prompt_dir = state.join("prompts");
+    let mut text = String::new();
+    for name in names {
+        if name.is_empty() || name.starts_with('.') || name.contains('/') {
+            return Err(format!("invalid prompt name {name:?}").into());
+        }
+        let file = prompt_dir.join(format!("{name}.md"));
+        if !file.is_file() {
+            return Err(format!("no prompt {name:?}: create the file {}", file.display()).into());
+        }
+        let part = std::fs::read_to_string(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+        text.push_str(part.trim_end());
+        text.push_str("\n\n");
+    }
+    // Named by content: the same prompts reuse the same folder.
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    let dir = cache.join(format!("{:016x}", hasher.finish()));
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700))?;
+    // Renamed into place, so a session starting now never reads half a file.
+    // The rename also marks the folder as used.
+    let tmp = dir.join(format!(".tmp-{}", std::process::id()));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, dir.join("system-prompt.md"))?;
+    Ok(Some(dir))
 }
 
 // Checks at most daily and never blocks a run.
