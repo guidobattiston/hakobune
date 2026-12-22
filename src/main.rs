@@ -28,9 +28,9 @@ s=$?
 # Save the login back; a missing file means /logout, which persists as well.
 if [ -d /creds ]; then
     cp /config/.credentials.json /creds/credentials.json 2>/dev/null \
-        || { printf '{}\n' > /creds/credentials.json; echo "hakobune: logged out" >&2; }
+        || { printf '{}\n' > /creds/credentials.json; echo "hako: logged out" >&2; }
 else
-    echo "hakobune: no /creds mount, login not saved" >&2
+    echo "hako: no /creds mount, login not saved" >&2
 fi
 exit $s"#;
 
@@ -46,7 +46,7 @@ fn main() {
 
 fn usage() {
     eprintln!(
-        "hakobune [--update] [--shell] [-C name] [-P name]... [--cpus 4] [--memory 4G] [--] [claude args...]\n\n\
+        "hako [--update] [--shell] [-C name] [-P name]... [--cpus 4] [--memory 4G] [--] [claude args...]\n\n\
          Runs Claude Code in an Apple `container` VM with the current directory mounted.\n  \
            --update    rebuild the image without cache (new Claude Code and packages)\n  \
            --shell     open bash in the VM instead of claude\n  \
@@ -134,7 +134,7 @@ fn run() -> Result<(), Err> {
     }
     let image = project_image(Path::new(cwd), update)?.unwrap_or_else(|| IMAGE.to_string());
 
-    // No tty when piped, so `echo ... | hakobune -p` works.
+    // No tty when piped, so `echo ... | hako -p` works.
     let tty = std::io::stdin().is_terminal().then_some("--tty");
     let mount = format!("{cwd}:{cwd}");
     let seed_ro = format!("type=bind,source={},target=/seed,readonly", seed.display());
@@ -250,7 +250,7 @@ fn version_check(state: &Path) {
             .find(|w| w.starts_with(|c: char| c.is_ascii_digit()))
             .ok_or("no version in output")?;
         if semver(installed) < semver(latest) {
-            let warning = format!("hakobune: container {installed} is installed but {latest} is out; old versions are unreliable (brew upgrade container)");
+            let warning = format!("hako: container {installed} is installed but {latest} is out; old versions are unreliable (brew upgrade container)");
             if std::io::stderr().is_terminal() {
                 eprintln!("\x1b[33m{warning}\x1b[0m");
             } else {
@@ -356,9 +356,9 @@ fn project_image(project: &Path, update: bool) -> Result<Option<String>, Err> {
 
 fn build(tag: &str, file: &Path, ctx: &Path, no_cache: bool) -> Result<(), Err> {
     // Builds cold-starting the buildkit VM can hit the XPC timeout.
-    eprintln!("hakobune: starting builder...");
+    eprintln!("hako: starting builder...");
     check(container().args(["builder", "start"]))?;
-    eprintln!("hakobune: building {tag}...");
+    eprintln!("hako: building {tag}...");
     let no_cache = no_cache.then_some("--no-cache");
     // The progress UI needs a tty; stay plain when piped.
     let progress = (!std::io::stderr().is_terminal()).then_some("--progress=plain");
@@ -370,7 +370,7 @@ fn build(tag: &str, file: &Path, ctx: &Path, no_cache: bool) -> Result<(), Err> 
             .arg(file)
             .args(no_cache)
             .arg(ctx)
-            // Keep stdout for claude, so `hakobune -p ... | jq` works.
+            // Keep stdout for claude, so `hako -p ... | jq` works.
             // Not --quiet: it hangs in container 1.5.0.
             .stdout(std::io::stderr()),
     )

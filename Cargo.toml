@@ -3,3 +3,7 @@ name = "hakobune"
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+[[bin]]
+name = "hako"
+path = "src/main.rs"
