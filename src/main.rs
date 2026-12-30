@@ -25,16 +25,24 @@ ENV PATH=/root/.local/bin:$PATH
 "#;
 
 // Copies the profile and login into place, runs claude or bash ("$0"), and
-// saves the login back out, the only thing that leaves the VM.
-const ENTRY: &str = r#"mkdir -p /config && cp -a /seed/. /config/ && cp /creds/credentials.json /config/.credentials.json
+// saves the login back out if this session changed it. Sessions can overlap, so
+// an unchanged login may be older than the saved one and must not replace it.
+const ENTRY: &str = r#"mkdir -p /config && cp -a /seed/. /config/ \
+    && cp /creds/credentials.json /login-at-start \
+    && cp /login-at-start /config/.credentials.json \
+    || { echo "hako: cannot set up the session; saved login left as is" >&2; exit 1; }
 "$0" "$@"
 s=$?
-# Save the login back; a missing file means /logout, which persists as well.
-if [ -d /creds ]; then
-    cp /config/.credentials.json /creds/credentials.json 2>/dev/null \
-        || { printf '{}\n' > /creds/credentials.json; echo "hako: logged out" >&2; }
-else
-    echo "hako: no /creds mount, login not saved" >&2
+if [ -e /config/.credentials.json ]; then
+    # Renamed into place, so a session starting now never reads half a file.
+    cmp -s /config/.credentials.json /login-at-start \
+        || { tmp=$(mktemp -p /creds) && cp /config/.credentials.json "$tmp" \
+            && mv "$tmp" /creds/credentials.json; } \
+        || echo "hako: login not saved" >&2
+# A missing file means /logout. It persists too, unless another session has
+# saved a newer login since.
+elif cmp -s /creds/credentials.json /login-at-start; then
+    printf '{}\n' > /creds/credentials.json && echo "hako: logged out" >&2
 fi
 exit $s"#;
 
@@ -63,7 +71,7 @@ fn usage() {
          .git is mounted read-only; commit on the host.\n\n\
          The profile is copied into the VM at start. Nothing written in the VM\n\
          persists except the login: /login once, it is kept in\n\
-         ~/.hakobune/credentials.json. CLAUDE_CODE_OAUTH_TOKEN and\n\
+         ~/.hakobune/creds/credentials.json. CLAUDE_CODE_OAUTH_TOKEN and\n\
          ANTHROPIC_API_KEY are forwarded when set and take precedence."
     );
 }
