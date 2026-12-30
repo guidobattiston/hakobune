@@ -12,7 +12,7 @@ type Err = Box<dyn std::error::Error>;
 // stored the short name as is, and would keep starting that one after a rebuild.
 const REGISTRY: &str = "docker.io/library/";
 const IMAGE: &str = "docker.io/library/hakobune:latest";
-const PROJECT_FILE: &str = ".hakobune/Containerfile";
+const PROJECT_DIR: &str = ".hakobune";
 
 // Root inside the VM: virtiofs ownership mapping can't get in the way, and
 // the VM is the sandbox anyway.
@@ -28,7 +28,8 @@ ENV PATH=/root/.local/bin:$PATH
 // saves the login back out if this session changed it. Sessions can overlap, so
 // an unchanged login may be older than the saved one and must not replace it.
 const ENTRY: &str = r#"mkdir -p /config && cp -a /seed/. /config/ \
-    && cp /creds/credentials.json /login-at-start \
+    && if [ -e /creds/credentials.json ]; then cp /creds/credentials.json /login-at-start; \
+       else echo '{}' > /login-at-start; fi \
     && cp /login-at-start /config/.credentials.json \
     || { echo "hako: cannot set up the session; saved login left as is" >&2; exit 1; }
 "$0" "$@"
@@ -68,9 +69,10 @@ fn usage() {
          To add a toolchain, create .hakobune/Containerfile in the project, starting\n\
          with `FROM hakobune:latest`. Editing it triggers a rebuild.\n\n\
          Run it from the root of a git repo.\n\
-         .git is mounted read-only; commit on the host.\n\n\
-         The profile is copied into the VM at start. Nothing written in the VM\n\
-         persists except the login: /login once, it is kept in\n\
+         .git and .hakobune are mounted read-only; commit and edit the toolchain on\n\
+         the host. Repos with submodules are not supported.\n\n\
+         The profile is copied into the VM at start. Only your project files and the\n\
+         login outlive a session: /login once, it is kept in\n\
          ~/.hakobune/creds/credentials.json. CLAUDE_CODE_OAUTH_TOKEN and\n\
          ANTHROPIC_API_KEY are forwarded when set and take precedence."
     );
@@ -136,8 +138,24 @@ fn run() -> Result<(), Err> {
     // Mounted read-only below: a hook or config written in the VM would run on
     // the host. Without a real .git directory here, the VM could create one.
     let git_dir = format!("{cwd}/.git");
-    if !std::fs::symlink_metadata(&git_dir).is_ok_and(|m| m.is_dir()) {
+    if !is_real_dir(&git_dir) {
         return Err("no .git directory here; run from the root of a git repo (not a worktree), or `git init` first".into());
+    }
+    // A submodule's own .git is a file in the writable project. The VM could point
+    // it at a config that runs commands, and `git status` here would obey it.
+    // This only protects git run in the root: the VM can still create a new repo in
+    // a subfolder, which git obeys once run in there or after `git add` of it.
+    if has_submodules(cwd)? {
+        return Err("repos with submodules are not supported: the VM could make git run commands on this Mac".into());
+    }
+    // Also read-only: the VM could swap it for a symlink, and a build would then
+    // copy whatever host folder it points to. Created here so the VM can't do it.
+    let project_dir = format!("{cwd}/{PROJECT_DIR}");
+    if std::fs::symlink_metadata(&project_dir).is_err() {
+        std::fs::create_dir(&project_dir).map_err(|e| format!("cannot create {project_dir}: {e}"))?;
+    }
+    if !is_real_dir(&project_dir) {
+        return Err(format!("{project_dir} must be a real folder, not a symlink or file").into());
     }
 
     ensure_system()?;
@@ -152,6 +170,7 @@ fn run() -> Result<(), Err> {
     let seed_ro = format!("type=bind,source={},target=/seed,readonly", seed.display());
     let creds_rw = format!("type=bind,source={},target=/creds", creds.display());
     let git_ro = format!("type=bind,source={git_dir},target={git_dir},readonly");
+    let project_ro = format!("type=bind,source={project_dir},target={project_dir},readonly");
     let forwarded_env = FORWARD_ENV
         .iter()
         .copied()
@@ -169,6 +188,7 @@ fn run() -> Result<(), Err> {
         // Same path inside as outside, so paths claude prints are valid on the host.
         .args(["--volume", &mount, "--workdir", cwd])
         .args(["--mount", &git_ro])
+        .args(["--mount", &project_ro])
         // The profile is copied in below; writes stay in the throwaway container.
         .args(["--mount", &seed_ro])
         .args(["--mount", &creds_rw])
@@ -231,6 +251,25 @@ fn joined_prompt(state: &Path, names: &[String]) -> Result<Option<PathBuf>, Err>
     Ok(Some(dir))
 }
 
+/// False for a symlink, even one to a folder.
+fn is_real_dir(path: &str) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+/// Asks the index, which the VM can't write. .gitmodules is an ordinary project file.
+fn has_submodules(repo: &str) -> Result<bool, Err> {
+    let out = Command::new("git")
+        .args(["-C", repo, "ls-files", "--stage"])
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|e| format!("cannot run `git` ({e})"))?;
+    if !out.status.success() {
+        return Err(format!("cannot check for submodules: `git ls-files` failed: {}", out.status).into());
+    }
+    // 160000 is the file mode git gives a submodule.
+    Ok(out.stdout.split(|b| *b == b'\n').any(|line| line.starts_with(b"160000 ")))
+}
+
 // Checks at most daily and never blocks a run.
 fn version_check(state: &Path) {
     let _ = (|| -> Result<(), Err> {
@@ -279,7 +318,9 @@ fn semver(v: &str) -> (u64, u64, u64) {
 }
 
 /// A folder holding the one file that outlives sessions, so a login done in
-/// the VM persists. Anything else a session left in it is thrown away.
+/// the VM persists. Anything else a session left in it is thrown away. The file
+/// itself is only opened in the VM: a session could have made it a symlink, which
+/// would lead to a host file here.
 fn credentials(state: &Path) -> Result<PathBuf, Err> {
     let dir = state.join("creds");
     std::fs::create_dir_all(&dir)?;
@@ -291,21 +332,6 @@ fn credentials(state: &Path) -> Result<PathBuf, Err> {
                 std::fs::remove_dir_all(&p)?;
             } else {
                 std::fs::remove_file(&p)?;
-            }
-        }
-    }
-    let path = dir.join("credentials.json");
-    match std::fs::symlink_metadata(&path) {
-        Err(_) => {
-            std::fs::write(&path, "{}\n")?;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        }
-        Ok(m) => {
-            if !m.is_file()
-                || m.len() > 16 * 1024
-                || !std::fs::read_to_string(&path)?.trim_start().starts_with('{')
-            {
-                return Err(format!("{} does not look like a credentials file", path.display()).into());
             }
         }
     }
@@ -352,7 +378,8 @@ fn build_base(state: &Path, no_cache: bool) -> Result<(), Err> {
 
 /// Builds the project's own image if it has a Containerfile, and returns its tag.
 fn project_image(project: &Path, update: bool) -> Result<Option<String>, Err> {
-    let file = project.join(PROJECT_FILE);
+    let ctx = project.join(PROJECT_DIR);
+    let file = ctx.join("Containerfile");
     if !file.try_exists()? {
         return Ok(None);
     }
@@ -364,7 +391,7 @@ fn project_image(project: &Path, update: bool) -> Result<Option<String>, Err> {
 
     // Always build: the layer cache notices a new base image or an edited file.
     // Context is .hakobune/, so target/ and friends aren't sent to the builder.
-    build(&tag, &file, &project.join(".hakobune"), update)?;
+    build(&tag, &file, &ctx, update)?;
     Ok(Some(tag))
 }
 

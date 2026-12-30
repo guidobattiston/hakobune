@@ -1,9 +1,9 @@
 # hakobune
 
-hakobune runs Claude Code in a Linux VM on your Mac, using Apple's [container](https://github.com/apple/container) tool. The VM sees only the current directory and its own Claude login, and `.git` is mounted read-only.
+hakobune runs Claude Code in a Linux VM on your Mac, using Apple's [container](https://github.com/apple/container) tool. The VM sees only the current directory and its own Claude login, and `.git` and `.hakobune` are mounted read-only.
 
 - Every session gets a fresh VM. Only your project files and the Claude login survive it.
-- `.git` is read-only. Claude edits, you commit.
+- `.git` and `.hakobune` are read-only. Claude edits, you commit.
 - Your own `~/.claude` stays out of the VM.
 - Each project can bring its own toolchain.
 - Separate Claude configs (`-C work`) and reusable system prompts (`-P review`).
@@ -18,6 +18,7 @@ hakobune runs Claude Code in a Linux VM on your Mac, using Apple's [container](h
 
 - **Data leaving over the network.** The VM has full internet access, so anything in it can be sent out, including your code and Claude login.
 - **Malicious files in your project.** Claude can write to the folder, and whatever you run from it later runs on your Mac. That includes gitignored files and Git hooks kept in the repo, like Husky's.
+- **Git repos created inside your project.** Claude can create one in a subfolder, with a config that runs commands. Git on your Mac runs them if you use it in that subfolder, or in the root after `git add` has picked the new repo up. Shell prompts and editors may run git there for you. Look for unexpected `.git` entries before you do either.
 
 ## Install
 
@@ -31,6 +32,8 @@ Then run `hako` from the root of a git repo. The first run builds the image, and
 
 ## Usage
 
-Run `hako` from the root of a git repo. To add a toolchain, put a Containerfile in `.hakobune/`; see `examples/rust`.
+Run `hako` from the root of a git repo. Repos with submodules are not supported: the VM could point a submodule at its own git config, and git on your Mac would run commands from it.
+
+To add a toolchain, put a Containerfile in `.hakobune/`; see `examples/rust`. Edit it on your Mac; Claude can't change it. `hako` creates the folder if it's missing.
 
 To add your own instructions to Claude's system prompt, put them in `~/.hakobune/prompts/NAME.md` and pass `-P NAME`, once per prompt.
