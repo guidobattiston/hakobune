@@ -1,9 +1,11 @@
+use std::fmt::Display;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::IsTerminal;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 type Err = Box<dyn std::error::Error>;
 
@@ -13,6 +15,7 @@ type Err = Box<dyn std::error::Error>;
 const REGISTRY: &str = "docker.io/library/";
 const IMAGE: &str = "docker.io/library/hakobune:latest";
 const PROJECT_DIR: &str = ".hakobune";
+const DAY: Duration = Duration::from_secs(24 * 3600);
 
 // Root inside the VM: virtiofs ownership mapping can't get in the way, and
 // the VM is the sandbox anyway.
@@ -78,67 +81,132 @@ fn usage() {
     );
 }
 
-fn run() -> Result<(), Err> {
-    let mut update = false;
-    let mut shell = false;
-    let mut profile = "default".to_string();
-    let mut prompts: Vec<String> = Vec::new();
-    let mut cpus = "4".to_string();
-    let mut memory = "4G".to_string();
-    let mut claude_args: Vec<String> = Vec::new();
+struct Options {
+    update: bool,
+    shell: bool,
+    profile: String,
+    prompts: Vec<String>,
+    cpus: String,
+    memory: String,
+    claude_args: Vec<String>,
+}
 
-    let mut it = std::env::args().skip(1);
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--update" => update = true,
-            "--shell" => shell = true,
-            "-C" | "--config" => profile = it.next().ok_or("-C needs a profile name")?,
-            "-P" => prompts.push(it.next().ok_or("-P needs a prompt name")?),
-            "--cpus" => cpus = it.next().ok_or("--cpus needs a value")?,
-            "--memory" => memory = it.next().ok_or("--memory needs a value")?,
-            "-h" | "--help" => {
-                usage();
-                return Ok(());
-            }
-            "--" => claude_args.extend(it.by_ref()),
-            // First arg we don't know: it and the rest belong to claude.
-            _ => {
-                claude_args.push(a);
-                claude_args.extend(it.by_ref());
-            }
-        }
-    }
+fn run() -> Result<(), Err> {
+    let options = parse_args()?;
 
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME not set")?);
     let state = home.join(".hakobune");
     std::fs::create_dir_all(&state)?;
     version_check(&state);
 
-    if profile.is_empty() || profile.starts_with('.') || profile.contains('/') {
-        return Err(format!("invalid profile name {profile:?}").into());
-    }
-    let profiles = state.join("profiles");
-    let seed = profiles.join(&profile);
-    if !seed.is_dir() {
-        if profile != "default" {
-            return Err(format!(
-                "no profile {profile:?}: create the folder {} and put a Claude config there",
-                seed.display()
-            )
-            .into());
-        }
-        std::fs::create_dir_all(&seed)?;
-        // Skips the first-run theme dialog, which would otherwise show every time.
-        std::fs::write(seed.join(".claude.json"), "{\"hasCompletedOnboarding\":true}\n")?;
-    }
+    let seed = profile_dir(&state, &options.profile)?;
     let creds = credentials(&state)?;
     let cwd = std::env::current_dir()?;
     let cwd = cwd.to_str().ok_or("current directory is not UTF-8")?;
-
-    // Mounted read-only below: a hook or config written in the VM would run on
-    // the host. Without a real .git directory here, the VM could create one.
     let git_dir = format!("{cwd}/.git");
-    if !is_real_dir(&git_dir) {
+    let project_dir = format!("{cwd}/{PROJECT_DIR}");
+    prepare_project(cwd, &git_dir, &project_dir)?;
+
+    ensure_system()?;
+    if options.update || !have_image(IMAGE)? {
+        build_base(&state, options.update)?;
+    }
+    let image = project_image(Path::new(cwd), options.update)?.unwrap_or_else(|| IMAGE.to_string());
+
+    // No tty when piped, so `echo ... | hako -p` works.
+    let tty = std::io::stdin().is_terminal().then_some("--tty");
+    let forwarded_env = FORWARD_ENV.iter().filter(|name| std::env::var_os(name).is_some());
+    let program = if options.shell { "bash" } else { "claude" };
+    let prompt = if options.shell { None } else { joined_prompt(&state, &options.prompts)? };
+    let prompt_mount = prompt.as_ref().map(|dir| ["--mount".to_string(), read_only(dir.display(), "/prompt")]);
+    let prompt_args = prompt.as_ref().map(|_| ["--append-system-prompt-file", "/prompt/system-prompt.md"]);
+
+    let err = container()
+        .args(["run", "--rm", "--interactive"])
+        .args(tty)
+        .args(["--cpus", &options.cpus, "--memory", &options.memory])
+        // Same path inside as outside, so paths claude prints are valid on the host.
+        .args(["--volume", &format!("{cwd}:{cwd}"), "--workdir", cwd])
+        .args(["--mount", &read_only(&git_dir, &git_dir)])
+        .args(["--mount", &read_only(&project_dir, &project_dir)])
+        // The profile is copied in below; writes stay in the throwaway container.
+        .args(["--mount", &read_only(seed.display(), "/seed")])
+        .args(["--mount", &format!("type=bind,source={},target=/creds", creds.display())])
+        .args(prompt_mount.into_iter().flatten())
+        .args(["--env", "CLAUDE_CONFIG_DIR=/config"])
+        // Lets --dangerously-skip-permissions run as root.
+        .args(["--env", "IS_SANDBOX=1"])
+        // An update inside the container is lost on exit. Use --update.
+        .args(["--env", "DISABLE_AUTOUPDATER=1"])
+        .args(forwarded_env.flat_map(|name| ["--env", name]))
+        .args([&image, "bash", "-c", ENTRY, program])
+        // Before claude's args, so it also works ahead of a subcommand.
+        .args(prompt_args.into_iter().flatten())
+        .args(&options.claude_args)
+        // exec so signals and the exit code are claude's, not ours.
+        .exec();
+    Err(err.into())
+}
+
+fn parse_args() -> Result<Options, Err> {
+    let mut options = Options {
+        update: false,
+        shell: false,
+        profile: "default".to_string(),
+        prompts: Vec::new(),
+        cpus: "4".to_string(),
+        memory: "4G".to_string(),
+        claude_args: Vec::new(),
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--update" => options.update = true,
+            "--shell" => options.shell = true,
+            "-C" | "--config" => options.profile = it.next().ok_or("-C needs a profile name")?,
+            "-P" => options.prompts.push(it.next().ok_or("-P needs a prompt name")?),
+            "--cpus" => options.cpus = it.next().ok_or("--cpus needs a value")?,
+            "--memory" => options.memory = it.next().ok_or("--memory needs a value")?,
+            "-h" | "--help" => {
+                usage();
+                std::process::exit(0);
+            }
+            "--" => options.claude_args.extend(it.by_ref()),
+            // First arg we don't know: it and the rest belong to claude.
+            _ => {
+                options.claude_args.push(a);
+                options.claude_args.extend(it.by_ref());
+            }
+        }
+    }
+    Ok(options)
+}
+
+fn profile_dir(state: &Path, name: &str) -> Result<PathBuf, Err> {
+    check_name("profile", name)?;
+    let dir = state.join("profiles").join(name);
+    if !dir.is_dir() {
+        if name != "default" {
+            return Err(format!("no profile {name:?}: create the folder {} and put a Claude config there", dir.display()).into());
+        }
+        std::fs::create_dir_all(&dir)?;
+        // Skips the first-run theme dialog, which would otherwise show every time.
+        std::fs::write(dir.join(".claude.json"), "{\"hasCompletedOnboarding\":true}\n")?;
+    }
+    Ok(dir)
+}
+
+fn check_name(kind: &str, name: &str) -> Result<(), Err> {
+    if name.is_empty() || name.starts_with('.') || name.contains('/') {
+        return Err(format!("invalid {kind} name {name:?}").into());
+    }
+    Ok(())
+}
+
+fn prepare_project(cwd: &str, git_dir: &str, project_dir: &str) -> Result<(), Err> {
+    // Mounted read-only: a hook or config written in the VM would run on
+    // the host. Without a real .git directory here, the VM could create one.
+    if !is_real_dir(git_dir) {
         return Err("no .git directory here; run from the root of a git repo (not a worktree), or `git init` first".into());
     }
     // A submodule's own .git is a file in the writable project. The VM could point
@@ -150,62 +218,17 @@ fn run() -> Result<(), Err> {
     }
     // Also read-only: the VM could swap it for a symlink, and a build would then
     // copy whatever host folder it points to. Created here so the VM can't do it.
-    let project_dir = format!("{cwd}/{PROJECT_DIR}");
-    if std::fs::symlink_metadata(&project_dir).is_err() {
-        std::fs::create_dir(&project_dir).map_err(|e| format!("cannot create {project_dir}: {e}"))?;
+    if std::fs::symlink_metadata(project_dir).is_err() {
+        std::fs::create_dir(project_dir).map_err(|e| format!("cannot create {project_dir}: {e}"))?;
     }
-    if !is_real_dir(&project_dir) {
+    if !is_real_dir(project_dir) {
         return Err(format!("{project_dir} must be a real folder, not a symlink or file").into());
     }
+    Ok(())
+}
 
-    ensure_system()?;
-    if update || !have_image(IMAGE)? {
-        build_base(&state, update)?;
-    }
-    let image = project_image(Path::new(cwd), update)?.unwrap_or_else(|| IMAGE.to_string());
-
-    // No tty when piped, so `echo ... | hako -p` works.
-    let tty = std::io::stdin().is_terminal().then_some("--tty");
-    let mount = format!("{cwd}:{cwd}");
-    let seed_ro = format!("type=bind,source={},target=/seed,readonly", seed.display());
-    let creds_rw = format!("type=bind,source={},target=/creds", creds.display());
-    let git_ro = format!("type=bind,source={git_dir},target={git_dir},readonly");
-    let project_ro = format!("type=bind,source={project_dir},target={project_dir},readonly");
-    let forwarded_env = FORWARD_ENV
-        .iter()
-        .copied()
-        .filter(|name| std::env::var_os(name).is_some())
-        .flat_map(|name| ["--env", name]);
-    let program = if shell { "bash" } else { "claude" };
-    let prompt_ro = if shell { None } else { joined_prompt(&state, &prompts)? }
-        .map(|dir| format!("type=bind,source={},target=/prompt,readonly", dir.display()));
-    let prompt_args = prompt_ro.as_ref().map(|_| ["--append-system-prompt-file", "/prompt/system-prompt.md"]);
-
-    let err = container()
-        .args(["run", "--rm", "--interactive"])
-        .args(tty)
-        .args(["--cpus", &cpus, "--memory", &memory])
-        // Same path inside as outside, so paths claude prints are valid on the host.
-        .args(["--volume", &mount, "--workdir", cwd])
-        .args(["--mount", &git_ro])
-        .args(["--mount", &project_ro])
-        // The profile is copied in below; writes stay in the throwaway container.
-        .args(["--mount", &seed_ro])
-        .args(["--mount", &creds_rw])
-        .args(prompt_ro.iter().flat_map(|m| ["--mount", m.as_str()]))
-        .args(["--env", "CLAUDE_CONFIG_DIR=/config"])
-        // Lets --dangerously-skip-permissions run as root.
-        .args(["--env", "IS_SANDBOX=1"])
-        // An update inside the container is lost on exit. Use --update.
-        .args(["--env", "DISABLE_AUTOUPDATER=1"])
-        .args(forwarded_env)
-        .args([image.as_str(), "bash", "-c", ENTRY, program])
-        // Before claude's args, so it also works ahead of a subcommand.
-        .args(prompt_args.into_iter().flatten())
-        .args(&claude_args)
-        // exec so signals and the exit code are claude's, not ours.
-        .exec();
-    Err(err.into())
+fn read_only(source: impl Display, target: &str) -> String {
+    format!("type=bind,source={source},target={target},readonly")
 }
 
 /// Joins the chosen prompts into one file, since claude keeps only the last
@@ -215,8 +238,7 @@ fn joined_prompt(state: &Path, names: &[String]) -> Result<Option<PathBuf>, Err>
     // We exec and can't clean up after a session, so drop folders unused for a month.
     let cache = state.join("prompt-cache");
     for e in std::fs::read_dir(&cache).into_iter().flatten().flatten() {
-        let age = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-        if age.is_some_and(|a| a.as_secs() > 30 * 24 * 3600) {
+        if age(&e.path()).is_some_and(|age| age > 30 * DAY) {
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
@@ -226,9 +248,7 @@ fn joined_prompt(state: &Path, names: &[String]) -> Result<Option<PathBuf>, Err>
     let prompt_dir = state.join("prompts");
     let mut text = String::new();
     for name in names {
-        if name.is_empty() || name.starts_with('.') || name.contains('/') {
-            return Err(format!("invalid prompt name {name:?}").into());
-        }
+        check_name("prompt", name)?;
         let file = prompt_dir.join(format!("{name}.md"));
         if !file.is_file() {
             return Err(format!("no prompt {name:?}: create the file {}", file.display()).into());
@@ -238,9 +258,7 @@ fn joined_prompt(state: &Path, names: &[String]) -> Result<Option<PathBuf>, Err>
         text.push_str("\n\n");
     }
     // Named by content: the same prompts reuse the same folder.
-    let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
-    let dir = cache.join(format!("{:016x}", hasher.finish()));
+    let dir = cache.join(hash_hex(&text));
     std::fs::create_dir_all(&dir)?;
     std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700))?;
     // Renamed into place, so a session starting now never reads half a file.
@@ -249,6 +267,16 @@ fn joined_prompt(state: &Path, names: &[String]) -> Result<Option<PathBuf>, Err>
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, dir.join("system-prompt.md"))?;
     Ok(Some(dir))
+}
+
+fn age(path: &Path) -> Option<Duration> {
+    std::fs::symlink_metadata(path).and_then(|m| m.modified()).ok()?.elapsed().ok()
+}
+
+fn hash_hex(value: impl Hash) -> String {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }
 
 /// False for a symlink, even one to a folder.
@@ -260,6 +288,8 @@ fn is_real_dir(path: &str) -> bool {
 fn has_submodules(repo: &str) -> Result<bool, Err> {
     let out = Command::new("git")
         .args(["-C", repo, "ls-files", "--stage"])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_INDEX_FILE")
         .stderr(Stdio::inherit())
         .output()
         .map_err(|e| format!("cannot run `git` ({e})"))?;
@@ -274,11 +304,7 @@ fn has_submodules(repo: &str) -> Result<bool, Err> {
 fn version_check(state: &Path) {
     let _ = (|| -> Result<(), Err> {
         let cache = state.join("latest-container");
-        let fresh = std::fs::metadata(&cache)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age.as_secs() < 24 * 3600);
+        let fresh = age(&cache).is_some_and(|age| age < DAY);
         if !fresh {
             let out = Command::new("curl")
                 .args(["-sI", "--max-time", "2"])
@@ -385,9 +411,7 @@ fn project_image(project: &Path, update: bool) -> Result<Option<String>, Err> {
     }
 
     // One tag per project, so projects can't pick up each other's image.
-    let mut hasher = DefaultHasher::new();
-    project.hash(&mut hasher);
-    let tag = format!("{REGISTRY}hakobune-project:{:016x}", hasher.finish());
+    let tag = format!("{REGISTRY}hakobune-project:{}", hash_hex(project));
 
     // Always build: the layer cache notices a new base image or an edited file.
     // Context is .hakobune/, so target/ and friends aren't sent to the builder.
